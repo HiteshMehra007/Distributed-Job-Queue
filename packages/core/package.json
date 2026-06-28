@@ -1,0 +1,16 @@
+{
+  "name": "core",
+  "module": "src/index.ts",
+  "type": "module",
+  "private": true,
+  "devDependencies": {
+    "@types/bun": "latest"
+  },
+  "peerDependencies": {
+    "typescript": "^5"
+  },
+  "dependencies": {
+    "ioredis": "^5.11.1",
+    "uuid": "^14.0.1"
+  }
+}
