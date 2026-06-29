@@ -47,7 +47,7 @@ export class Queue {
             error: '',
             workerId: '',
         };
-        // TODO: Add try catch
+
         // Insert job in required queue
         // MULTI/EXEC - Either all LPUSH/ZADD, HSET succed or both fails
         const pipeline = this.redis.multi();
@@ -63,52 +63,99 @@ export class Queue {
             pipeline.lpush(this.keys.waiting(), id);
         }
 
-        // TODO: Add try catch and only reurn jobData is case of success throw error inside catch
-        await pipeline.exec();
-
-        return jobData;
-    }
-
-    async getJob(id: string): Promise<JobData | null> {
-        // TODO: Add try catch
-        const jobData = await this.redis.hgetall(this.keys.job(id));
-        if (!jobData || !jobData.id) return null;
-        return {
-            ...jobData,
-            attempts: parseInt(jobData.attempts ?? '0'),
-            maxRetries: parseInt(jobData.maxRetries ?? '1'),
-            createdAt: parseInt(jobData.createdAt ?? '0'),
-            startedAt: parseInt(jobData.startedAt ?? '0'),
-            completedAt: parseInt(jobData.completedAt ?? '0'),
-            failedAt: parseInt(jobData.failedAt ?? '0'),
-        } as JobData;
-    }
-
-    async getStats() {
-        // TODO: Add try catch and also fix the cases where one promise fails what will be sent in response?
-        const [waiting, delayed, dead, active, completed, failed] = await Promise.allSettled([
-            this.redis.llen(this.keys.waiting()),
-            this.redis.zcard(this.keys.delayed()),
-            this.redis.llen(this.keys.dead()),
-            this.redis.llen(this.keys.active()),
-            this.redis.get(this.keys.completedCount()),
-            this.redis.get(this.keys.failedCount())
-        ])
-
-        const numberValue = (result: PromiseSettledResult<number>) =>
-            result.status === 'fulfilled' ? result.value : 0;
-
-        return {
-            waiting: numberValue(waiting),
-            delayed: numberValue(delayed),
-            dead: numberValue(dead),
-            active: numberValue(active),
-            completed: parseInt(completed.status === 'fulfilled' ? completed.value ?? '0' : '0'),
-            failed: parseInt(failed.status === 'fulfilled' ? failed.value ?? '0' : '0'),
+        try {
+            await pipeline.exec();
+            const result = await this.getJob(id);
+            if (!result) {
+                throw new Error(`Job ${id} was not found after creation`);
+            }
+            return result;
+        } catch (error) {
+            console.error(`Error while adding job to queue:`, error);
+            throw new Error(`Error while adding job to queue: ${error}`);
         }
     }
 
-    async getJobs(status: JobStatus, limit: number = 50) {
-        // TODO: This function find and returns the job based on status and limit (Implement later)
+    async getJob(id: string): Promise<JobData | null> {
+        try {
+            const jobData = await this.redis.hgetall(this.keys.job(id));
+            if (!jobData || !jobData.id) return null;
+
+            return {
+                ...jobData,
+                attempts: parseInt(jobData.attempts ?? '0'),
+                maxRetries: parseInt(jobData.maxRetries ?? '1'),
+                createdAt: parseInt(jobData.createdAt ?? '0'),
+                startedAt: parseInt(jobData.startedAt ?? '0'),
+                completedAt: parseInt(jobData.completedAt ?? '0'),
+                failedAt: parseInt(jobData.failedAt ?? '0'),
+            } as JobData;
+        } catch (error) {
+            console.error('Error while fetching the job from redis: ', error);
+            throw new Error(`Error while fetching job id: ${id}`);
+        }
+    }
+
+    async getStats() {
+        try {
+            const [waiting, delayed, dead, active, completed, failed] = await Promise.allSettled([
+                this.redis.llen(this.keys.waiting()),
+                this.redis.zcard(this.keys.delayed()),
+                this.redis.llen(this.keys.dead()),
+                this.redis.llen(this.keys.active()),
+                this.redis.get(this.keys.completedCount()),
+                this.redis.get(this.keys.failedCount())
+            ])
+
+            const numberValue = (result: PromiseSettledResult<number>) =>
+                result.status === 'fulfilled' ? result.value : null;
+
+            return {
+                waiting: numberValue(waiting),
+                delayed: numberValue(delayed),
+                dead: numberValue(dead),
+                active: numberValue(active),
+                completed: completed.status === 'fulfilled' ? parseInt(completed.value ?? '0') : null,
+                failed: failed.status === 'fulfilled' ? parseInt(failed.value ?? '0') : null,
+            }
+        } catch (error) {
+            console.error('Error while fetching the status of queues: ', error);
+            throw new Error('Error while fetching status from redis');
+        }
+    }
+
+    async getJobs(status: JobStatus, limit: number = 50): Promise<JobData[]> {
+        try {
+            let jobs: string[] = [];
+            switch (status) {
+                case 'waiting':
+                    // List
+                    jobs = await this.redis.lrange(this.keys.waiting(), 0, limit - 1);
+                    break;
+                case 'active':
+                    // List
+                    jobs = await this.redis.lrange(this.keys.active(), 0, limit - 1);
+                    break;
+                case 'delayed':
+                    // Sorted Set
+                    jobs = await this.redis.zrange(this.keys.delayed(), 0, limit - 1);
+                    break;
+                case 'dead':
+                    // List
+                    jobs = await this.redis.lrange(this.keys.dead(), 0, limit - 1);
+                    break;
+            }
+
+            const results = await Promise.allSettled(jobs.map(jobId => this.getJob(jobId)));
+            return results.reduce<JobData[]>((jobList, result) => {
+                if (result.status === 'fulfilled' && result.value) {
+                    jobList.push(result.value);
+                }
+                return jobList;
+            }, []);
+        } catch (error) {
+            console.error('Error while fetching jobs from queue: ', error);
+            throw new Error('Error while fetching jobs from queue');
+        }
     }
 };
