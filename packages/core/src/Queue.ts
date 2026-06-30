@@ -98,25 +98,32 @@ export class Queue {
 
     async getStats() {
         try {
-            const [waiting, delayed, dead, active, completed, failed] = await Promise.allSettled([
-                this.redis.llen(this.keys.waiting()),
-                this.redis.zcard(this.keys.delayed()),
-                this.redis.llen(this.keys.dead()),
-                this.redis.llen(this.keys.active()),
-                this.redis.get(this.keys.completedCount()),
-                this.redis.get(this.keys.failedCount())
-            ])
+            const results = await this.redis
+                .pipeline()
+                .llen(this.keys.waiting())
+                .zcard(this.keys.delayed())
+                .llen(this.keys.dead())
+                .llen(this.keys.active())
+                .get(this.keys.completedCount())
+                .get(this.keys.failedCount())
+                .exec();
 
-            const numberValue = (result: PromiseSettledResult<number>) =>
-                result.status === 'fulfilled' ? result.value : null;
+            const valueAt = <T>(index: number): T | null => {
+                const result = results?.[index] as [Error | null, T] | undefined;
+                return result && !result[0] ? result[1] : null;
+            };
+            const countAt = (index: number): number | null => {
+                const result = results?.[index] as [Error | null, string | null] | undefined;
+                return result && !result[0] ? parseInt(result[1] ?? '0') : null;
+            };
 
             return {
-                waiting: numberValue(waiting),
-                delayed: numberValue(delayed),
-                dead: numberValue(dead),
-                active: numberValue(active),
-                completed: completed.status === 'fulfilled' ? parseInt(completed.value ?? '0') : null,
-                failed: failed.status === 'fulfilled' ? parseInt(failed.value ?? '0') : null,
+                waiting: valueAt<number>(0),
+                delayed: valueAt<number>(1),
+                dead: valueAt<number>(2),
+                active: valueAt<number>(3),
+                completed: countAt(4),
+                failed: countAt(5),
             }
         } catch (error) {
             console.error('Error while fetching the status of queues: ', error);
@@ -126,33 +133,51 @@ export class Queue {
 
     async getJobs(status: JobStatus, limit: number = 50): Promise<JobData[]> {
         try {
-            let jobs: string[] = [];
+            let jobIds: string[] = [];
             switch (status) {
                 case 'waiting':
                     // List
-                    jobs = await this.redis.lrange(this.keys.waiting(), 0, limit - 1);
+                    jobIds = await this.redis.lrange(this.keys.waiting(), 0, limit - 1);
                     break;
                 case 'active':
                     // List
-                    jobs = await this.redis.lrange(this.keys.active(), 0, limit - 1);
+                    jobIds = await this.redis.lrange(this.keys.active(), 0, limit - 1);
                     break;
                 case 'delayed':
                     // Sorted Set
-                    jobs = await this.redis.zrange(this.keys.delayed(), 0, limit - 1);
+                    jobIds = await this.redis.zrange(this.keys.delayed(), 0, limit - 1);
                     break;
                 case 'dead':
                     // List
-                    jobs = await this.redis.lrange(this.keys.dead(), 0, limit - 1);
+                    jobIds = await this.redis.lrange(this.keys.dead(), 0, limit - 1);
                     break;
             }
 
-            const results = await Promise.allSettled(jobs.map(jobId => this.getJob(jobId)));
-            return results.reduce<JobData[]>((jobList, result) => {
-                if (result.status === 'fulfilled' && result.value) {
-                    jobList.push(result.value);
-                }
-                return jobList;
-            }, []);
+            const pipeline = this.redis.pipeline();
+            for (const jobId of jobIds) {
+                pipeline.hgetall(this.keys.job(jobId));
+            }
+
+            const results = await pipeline.exec();
+
+            if (!results) return [];
+
+            const jobs: JobData[] = [];
+            for (const result of results) {
+                const [error, jobData] = result as [Error | null, Record<string, string> | null];
+                if (error || !jobData || !jobData.id) continue;
+
+                jobs.push({
+                    ...jobData,
+                    attempts: parseInt(jobData.attempts ?? '0'),
+                    maxRetries: parseInt(jobData.maxRetries ?? '1'),
+                    createdAt: parseInt(jobData.createdAt ?? '0'),
+                    startedAt: parseInt(jobData.startedAt ?? '0'),
+                    completedAt: parseInt(jobData.completedAt ?? '0'),
+                    failedAt: parseInt(jobData.failedAt ?? '0'),
+                } as JobData);
+            }
+            return jobs;
         } catch (error) {
             console.error('Error while fetching jobs from queue: ', error);
             throw new Error('Error while fetching jobs from queue');
